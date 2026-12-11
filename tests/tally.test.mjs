@@ -158,6 +158,12 @@ test('a CR as the last byte of a value is kept when it is not the CRLF CR', () =
   expectBytes(doc('x\r\r'), 'x\r\r 1\n');
 });
 
+test('an empty first field closed by CRLF is the empty value, and a row of one CR is too', () => {
+  expectBytes(doc(',\r\n'), ' 1\n');
+  expectBytes(doc('\r\n'), ' 1\n');
+  expectBytes(doc(',\r\n\r\nx,1\r\n'), ' 2\nx 1\n');
+});
+
 test('a lone CR does not end a row', () => {
   expectBytes(doc('a\rb\r\n'), 'a\rb 1\n');
 });
