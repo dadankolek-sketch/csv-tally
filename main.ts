@@ -1,13 +1,11 @@
 // Count the rows of a CSV document by the value of their first field.
 //
 // One pass over the raw bytes: no decoding of the document, no split, no array
-// of rows. Each row costs a memchr for the line, a memchr for the first comma,
-// and a hash of the field's own bytes in place. The counts live in an
-// open-addressing table of byte ranges into the document, so a row allocates
-// nothing at all: no string, no key object, no entry. Only the distinct values
-// become strings, once, after the scan, and only they are sorted. They are one
-// character per byte, so the default comparator's order is their UTF-8 byte
-// order, prefix first.
+// of rows. Each row costs a memchr for the line, a memchr for the first comma
+// and one latin1 string of the first field, which is the key of a Map. The Map
+// is native and its hash is tuned, so a row pays no probe loop and no grow
+// check of our own. The keys are one character per byte, so their string order
+// is their UTF-8 byte order, prefix first, and the default comparator is right.
 //
 //   node main.ts <infile> <outfile>
 //   MAKEFUN_INPUT_DIR=/input MAKEFUN_OUTPUT_DIR=/output node main.ts
@@ -27,34 +25,11 @@ const HERE = dirname(__filename);
  * each line ended by LF. The returned string is latin1 (one character per
  * byte), so it must be written with the latin1 encoding.
  */
-/**
- * The answer for one document: for every distinct first-field value, the value,
- * one space and its row count, in ascending order of the values' UTF-8 bytes,
- * each line ended by LF.
- *
- * The counts live in an open-addressing table of byte ranges into the document
- * itself, so a row is hashed in place and never allocates a string. Only the
- * distinct keys are materialised, once, after the scan.
- */
 function tally(buf: Buffer): string {
   const n = buf.length;
   if (n === 0) return '';
 
-  let cap = 4096;
-  let mask = cap - 1;
-  let hashes = new Int32Array(cap);
-  let starts = new Int32Array(cap);
-  let lens = new Int32Array(cap);
-  let counts = new Int32Array(cap);
-  lens.fill(-1);
-
-  // One entry per distinct key, in the order first seen: the byte range and the
-  // slot holding its count.
-  let keyStart: number[] = [];
-  let keyLen: number[] = [];
-  let keySlot: number[] = [];
-  let distinct = 0;
-
+  const counts = new Map<string, number>();
   let nextComma = -1;
   let commaSearched = false;
   let pos = 0;
@@ -75,92 +50,18 @@ function tally(buf: Buffer): string {
     // byte of a row with no LF) stays in the value.
     if (fieldEnd === end && closed && fieldEnd > pos && buf[fieldEnd - 1] === CR) fieldEnd -= 1;
 
-    const len = fieldEnd - pos;
-    // FNV-1a over the field's own bytes: no string, no copy. Kept signed, so it
-    // compares equal to what Int32Array stores; an empty field would otherwise
-    // keep the unsigned basis and never match its own slot.
-    let h = 0x811c9dc5 | 0;
-    for (let i = pos; i < fieldEnd; i += 1) {
-      h ^= buf[i];
-      h = Math.imul(h, 0x01000193);
-    }
-
-    let slot = h & mask;
-    for (;;) {
-      const slen = lens[slot];
-      if (slen === -1) {
-        lens[slot] = len;
-        starts[slot] = pos;
-        hashes[slot] = h;
-        counts[slot] = 1;
-        keyStart.push(pos);
-        keyLen.push(len);
-        keySlot.push(slot);
-        distinct += 1;
-        break;
-      }
-      if (slen === len && hashes[slot] === h) {
-        const off = starts[slot];
-        let i = 0;
-        while (i < len && buf[off + i] === buf[pos + i]) i += 1;
-        if (i === len) {
-          counts[slot] += 1;
-          break;
-        }
-      }
-      slot = (slot + 1) & mask;
-    }
-
-    if (distinct * 2 >= cap) {
-      // Grow and reinsert every live entry from its stored hash.
-      const ncap = cap * 2;
-      const nmask = ncap - 1;
-      const nhashes = new Int32Array(ncap);
-      const nstarts = new Int32Array(ncap);
-      const nlens = new Int32Array(ncap);
-      const ncounts = new Int32Array(ncap);
-      nlens.fill(-1);
-      for (let s = 0; s < cap; s += 1) {
-        if (lens[s] === -1) continue;
-        let t = hashes[s] & nmask;
-        while (nlens[t] !== -1) t = (t + 1) & nmask;
-        nlens[t] = lens[s];
-        nstarts[t] = starts[s];
-        nhashes[t] = hashes[s];
-        ncounts[t] = counts[s];
-      }
-      for (let i = 0; i < distinct; i += 1) {
-        const s = keySlot[i];
-        let t = hashes[s] & nmask;
-        while (nlens[t] !== -1 && !(nlens[t] === lens[s] && nstarts[t] === starts[s])) t = (t + 1) & nmask;
-        keySlot[i] = t;
-      }
-      cap = ncap;
-      mask = nmask;
-      hashes = nhashes;
-      starts = nstarts;
-      lens = nlens;
-      counts = ncounts;
-    }
-
+    const key = buf.toString('latin1', pos, fieldEnd);
+    counts.set(key, (counts.get(key) || 0) + 1);
     pos = end + 1;
   }
 
-  // Only the distinct keys become strings, and only here. One byte per
-  // character, so the default comparator's order is the UTF-8 byte order.
-  const pairs: string[] = new Array(distinct);
-  for (let i = 0; i < distinct; i += 1) {
-    const start = keyStart[i];
-    pairs[i] = buf.toString('latin1', start, start + keyLen[i]);
-  }
-  const order: number[] = new Array(distinct);
-  for (let i = 0; i < distinct; i += 1) order[i] = i;
-  order.sort((a, b) => (pairs[a] < pairs[b] ? -1 : pairs[a] > pairs[b] ? 1 : 0));
-
+  // One-byte-per-character keys sort by UTF-8 bytes under the default
+  // comparator, and a prefix comes before what extends it.
+  const keys = Array.from(counts.keys()).sort();
   let answer = '';
-  for (let i = 0; i < distinct; i += 1) {
-    const k = order[i];
-    answer += pairs[k] + ' ' + counts[keySlot[k]] + '\n';
+  for (let i = 0; i < keys.length; i += 1) {
+    const key = keys[i];
+    answer += key + ' ' + counts.get(key) + '\n';
   }
   return answer;
 }
